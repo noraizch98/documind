@@ -5,20 +5,25 @@ from __future__ import annotations
 import re
 import string
 from functools import lru_cache
+from pathlib import Path
 
 import nltk
 from nltk.corpus import stopwords
 from nltk.tokenize import sent_tokenize, word_tokenize
 
+_BUNDLED_NLTK = Path(__file__).resolve().parent.parent / "nltk_data"
+if _BUNDLED_NLTK.is_dir():
+    bundled = str(_BUNDLED_NLTK)
+    if bundled not in nltk.data.path:
+        nltk.data.path.insert(0, bundled)
+
 
 def ensure_nltk_data() -> None:
-    """Download required NLTK corpora/tokenizers once."""
-    packages = ("punkt", "punkt_tab", "stopwords")
-    for package in packages:
+    """Download only the tokenizer and stop-word list needed to open a document."""
+    needed = (("tokenizers/punkt_tab", "punkt_tab"), ("corpora/stopwords", "stopwords"))
+    for resource, package in needed:
         try:
-            nltk.data.find(
-                f"tokenizers/{package}" if package.startswith("punkt") else f"corpora/{package}"
-            )
+            nltk.data.find(resource)
         except LookupError:
             nltk.download(package, quiet=True)
 

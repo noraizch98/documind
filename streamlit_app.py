@@ -11,13 +11,6 @@ BACKEND = Path(__file__).resolve().parent / "backend"
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
-from analyzer import analyze_document  # noqa: E402
-from document_reader import DocumentExtractionError, extract_text_from_bytes  # noqa: E402
-from qa_system import answer_question  # noqa: E402
-from sentence_quality import ensure_tagger  # noqa: E402
-from summarizer import summarize  # noqa: E402
-from text_processor import ensure_nltk_data  # noqa: E402
-
 st.set_page_config(
     page_title="DocuMind",
     page_icon="📄",
@@ -26,22 +19,35 @@ st.set_page_config(
 )
 
 
-@st.cache_resource
-def prepare_nlp() -> bool:
+@st.cache_resource(show_spinner=False)
+def get_backend() -> dict:
+    """Import the language tools after the page is already on screen."""
+    from analyzer import analyze_document
+    from document_reader import DocumentExtractionError, extract_text_from_bytes
+    from qa_system import answer_question
+    from summarizer import summarize
+    from text_processor import ensure_nltk_data
+
     ensure_nltk_data()
-    ensure_tagger()
-    return True
+    return {
+        "analyze_document": analyze_document,
+        "extract_text_from_bytes": extract_text_from_bytes,
+        "DocumentExtractionError": DocumentExtractionError,
+        "answer_question": answer_question,
+        "summarize": summarize,
+    }
 
 
 @st.cache_data(show_spinner=False)
 def load_file(name: str, content: bytes) -> tuple[str, dict]:
-    text = extract_text_from_bytes(name, content)
-    return text, analyze_document(text)
+    api = get_backend()
+    text = api["extract_text_from_bytes"](name, content)
+    return text, api["analyze_document"](text)
 
 
 @st.cache_data(show_spinner=False)
 def load_pasted(text: str) -> dict:
-    return analyze_document(text)
+    return get_backend()["analyze_document"](text)
 
 
 def _summary_download(filename: str, result: dict) -> str:
@@ -68,8 +74,6 @@ SAMPLE_QUESTIONS = [
     "What method was used?",
     "What accuracy did the model achieve?",
 ]
-
-prepare_nlp()
 
 if "pasted_text" not in st.session_state:
     st.session_state.pasted_text = SAMPLE_TEXT
@@ -125,26 +129,27 @@ pasted = st.text_area(
 
 text = ""
 filename = "pasted.txt"
-analysis = None
 error = ""
 
-try:
-    if uploaded is not None:
-        filename = uploaded.name
-        text, analysis = load_file(filename, uploaded.getvalue())
-    elif pasted.strip():
-        text = pasted.strip()
-        filename = "sample.txt" if text == SAMPLE_TEXT.strip() else "pasted.txt"
-        analysis = load_pasted(text)
-except DocumentExtractionError as exc:
-    error = str(exc)
-except Exception as exc:  # noqa: BLE001
-    error = f"Could not read that document: {exc}"
+if uploaded is not None:
+    with st.spinner("Reading the file…"):
+        try:
+            filename = uploaded.name
+            text, analysis = load_file(filename, uploaded.getvalue())
+            st.session_state.analysis = analysis
+            st.session_state.analysis_for = text
+        except get_backend()["DocumentExtractionError"] as exc:
+            error = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            error = f"Could not read that document: {exc}"
+elif pasted.strip():
+    text = pasted.strip()
+    filename = "sample.txt" if text == SAMPLE_TEXT.strip() else "pasted.txt"
 
 if error:
     st.error(error)
 
-if not text or analysis is None:
+if not text:
     st.info("Add a document to see keywords, a summary, and answers.")
     st.stop()
 
@@ -153,30 +158,14 @@ if st.session_state.get("source_key") != source_key:
     st.session_state.source_key = source_key
     st.session_state.summary = None
     st.session_state.qa = None
+    st.session_state.analysis = None
+    st.session_state.analysis_for = ""
 
-stats = analysis["statistics"]
-st.subheader(filename)
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Words", f"{stats['total_words']:,}")
-c2.metric("Sentences", f"{stats['total_sentences']:,}")
-c3.metric("Unique words", f"{stats['unique_words']:,}")
-c4.metric("Avg. sentence", stats["average_sentence_length"])
-
-if analysis["keywords"]:
-    st.markdown("**Keywords**")
-    st.write(" · ".join(analysis["keywords"]))
-
-frequent = analysis["most_frequent_words"]
-if frequent:
-    st.markdown("**Most frequent words**")
-    st.bar_chart(
-        {item["word"]: item["count"] for item in frequent},
-        horizontal=True,
-        height=280,
-    )
-
-with st.expander("Document preview", expanded=False):
-    st.write(analysis["preview"])
+def _store_analysis(document: str) -> None:
+    if st.session_state.get("analysis_for") == document and st.session_state.get("analysis"):
+        return
+    st.session_state.analysis = load_pasted(document)
+    st.session_state.analysis_for = document
 
 st.divider()
 st.subheader("Summary")
@@ -187,12 +176,12 @@ length = st.selectbox(
     format_func=lambda value: value.capitalize(),
 )
 
-if st.session_state.get("summary") is None and text == SAMPLE_TEXT.strip():
-    st.session_state.summary = summarize(text, method="extractive", summary_length=length)
-
 if st.button("Summarize", type="primary", use_container_width=True):
-    with st.spinner("Reading the document…"):
-        st.session_state.summary = summarize(text, method="extractive", summary_length=length)
+    with st.spinner("Writing the summary…"):
+        _store_analysis(text)
+        st.session_state.summary = get_backend()["summarize"](
+            text, method="extractive", summary_length=length
+        )
 
 summary = st.session_state.get("summary")
 if summary and summary.get("points"):
@@ -221,12 +210,36 @@ st.caption("Sample questions")
 for sample_question in SAMPLE_QUESTIONS:
     if st.button(sample_question, key=f"sample-{sample_question}", use_container_width=True):
         with st.spinner("Looking through the document…"):
-            st.session_state.qa = answer_question(sample_question, text)
+            _store_analysis(text)
+            st.session_state.qa = get_backend()["answer_question"](sample_question, text)
             st.session_state.qa_question = sample_question
 if st.button("Get answer", use_container_width=True, disabled=not question.strip()):
     with st.spinner("Looking through the document…"):
-        st.session_state.qa = answer_question(question.strip(), text)
+        _store_analysis(text)
+        st.session_state.qa = get_backend()["answer_question"](question.strip(), text)
         st.session_state.qa_question = question.strip()
+
+analysis = st.session_state.get("analysis")
+if analysis and st.session_state.get("analysis_for") == text:
+    stats = analysis["statistics"]
+    st.divider()
+    st.subheader(filename)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Words", f"{stats['total_words']:,}")
+    c2.metric("Sentences", f"{stats['total_sentences']:,}")
+    c3.metric("Unique words", f"{stats['unique_words']:,}")
+    c4.metric("Avg. sentence", stats["average_sentence_length"])
+    if analysis["keywords"]:
+        st.markdown("**Keywords**")
+        st.write(" · ".join(analysis["keywords"]))
+    frequent = analysis["most_frequent_words"]
+    if frequent:
+        st.markdown("**Most frequent words**")
+        st.bar_chart(
+            {item["word"]: item["count"] for item in frequent},
+            horizontal=True,
+            height=280,
+        )
 
 qa = st.session_state.get("qa")
 if qa:
