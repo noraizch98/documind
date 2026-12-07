@@ -55,7 +55,24 @@ def _summary_download(filename: str, result: dict) -> str:
     )
 
 
+SAMPLE_TEXT = """Machine Learning for Fraud Detection in Financial Transactions
+
+The proposed system uses machine learning to detect fraudulent transactions in online banking. The main objective of this research is to improve the accuracy of fraud detection while reducing false positive rates. The methodology involved training a random forest classifier and a neural network on a dataset containing 100,000 transactions collected from a European banking partner.
+
+Feature engineering included transaction amount, time of day, merchant category, and historical customer behavior. The system was evaluated using precision, recall, and F1-score. Major findings show that the ensemble model achieved 96.4 percent accuracy and reduced false positives by 18 percent compared to a rule-based baseline.
+
+The study concludes that machine learning enables computers to learn patterns from data and make predictions without being explicitly programmed for every fraud scenario. Future work will explore real-time streaming inference and multilingual customer alerts."""
+
+SAMPLE_QUESTIONS = [
+    "What is the main objective?",
+    "What method was used?",
+    "What accuracy did the model achieve?",
+]
+
 prepare_nlp()
+
+if "pasted_text" not in st.session_state:
+    st.session_state.pasted_text = SAMPLE_TEXT
 
 st.markdown(
     """
@@ -89,8 +106,8 @@ st.markdown(
 st.markdown('<p class="documind-kicker">NLP · Text mining</p>', unsafe_allow_html=True)
 st.markdown('<h1 class="documind-title">DocuMind</h1>', unsafe_allow_html=True)
 st.write(
-    "Upload a PDF, DOCX, or TXT file. Get keywords, a summary, and answers "
-    "taken from that document. Open this page on any phone."
+    "A sample paragraph is already in the box. Summarize it, tap a sample question, "
+    "or replace it with your own PDF, DOCX, or TXT."
 )
 
 uploaded = st.file_uploader(
@@ -98,9 +115,11 @@ uploaded = st.file_uploader(
     type=["pdf", "docx", "txt"],
     help="PDF, DOCX, or TXT, up to 200 MB. Scanned PDFs without text are not supported.",
 )
+st.button("Put the sample paragraph back", on_click=lambda: st.session_state.update(pasted_text=SAMPLE_TEXT))
 pasted = st.text_area(
     "Or paste text",
-    height=140,
+    height=240,
+    key="pasted_text",
     placeholder="Paste a paragraph or a whole document here.",
 )
 
@@ -115,6 +134,7 @@ try:
         text, analysis = load_file(filename, uploaded.getvalue())
     elif pasted.strip():
         text = pasted.strip()
+        filename = "sample.txt" if text == SAMPLE_TEXT.strip() else "pasted.txt"
         analysis = load_pasted(text)
 except DocumentExtractionError as exc:
     error = str(exc)
@@ -167,6 +187,9 @@ length = st.selectbox(
     format_func=lambda value: value.capitalize(),
 )
 
+if st.session_state.get("summary") is None and text == SAMPLE_TEXT.strip():
+    st.session_state.summary = summarize(text, method="extractive", summary_length=length)
+
 if st.button("Summarize", type="primary", use_container_width=True):
     with st.spinner("Reading the document…"):
         st.session_state.summary = summarize(text, method="extractive", summary_length=length)
@@ -194,6 +217,12 @@ question = st.text_input(
     placeholder="What is this document about?",
     label_visibility="collapsed",
 )
+st.caption("Sample questions")
+for sample_question in SAMPLE_QUESTIONS:
+    if st.button(sample_question, key=f"sample-{sample_question}", use_container_width=True):
+        with st.spinner("Looking through the document…"):
+            st.session_state.qa = answer_question(sample_question, text)
+            st.session_state.qa_question = sample_question
 if st.button("Get answer", use_container_width=True, disabled=not question.strip()):
     with st.spinner("Looking through the document…"):
         st.session_state.qa = answer_question(question.strip(), text)
