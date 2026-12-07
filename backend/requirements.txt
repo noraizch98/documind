@@ -1,0 +1,20 @@
+# Core API + NLP (required)
+fastapi>=0.115.0
+uvicorn[standard]>=0.34.0
+python-multipart>=0.0.20
+PyPDF2>=3.0.1
+python-docx>=1.1.2
+nltk>=3.9.1
+scikit-learn>=1.6.0
+numpy>=2.0.0
+pydantic>=2.10.0
+
+# Optional AI models (abstractive summarization + DistilBERT QA)
+# Install when you have enough disk/RAM (~2–4 GB download):
+#   pip install torch transformers sentence-transformers
+# transformers>=4.48.0
+# sentence-transformers>=3.4.0
+# torch>=2.2.0
+
+# Fine-tuning the summarizer on CNN/DailyMail (see train_summarizer.py):
+#   pip install "datasets>=3.0.0" rouge-score "huggingface-hub>=1.31.0,<2.0"

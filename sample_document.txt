@@ -1,0 +1,9 @@
+Machine Learning for Fraud Detection in Financial Transactions
+
+Abstract
+
+The proposed system uses machine learning to detect fraudulent transactions in online banking. The main objective of this research is to improve the accuracy of fraud detection while reducing false positive rates. The methodology involved training a random forest classifier and a neural network on a dataset containing 100,000 transactions collected from a European banking partner.
+
+Feature engineering included transaction amount, time of day, merchant category, and historical customer behavior. The system was evaluated using precision, recall, and F1-score. Major findings show that the ensemble model achieved 96.4 percent accuracy and reduced false positives by 18 percent compared to a rule-based baseline.
+
+The study concludes that machine learning enables computers to learn patterns from data and make predictions without being explicitly programmed for every fraud scenario. Future work will explore real-time streaming inference and multilingual customer alerts.
