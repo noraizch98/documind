@@ -6,15 +6,34 @@ import logging
 import re
 from typing import Any
 
-import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
 
+from sentence_quality import _has_verb, polish_sentence, repair_document_text
 from text_processor import tokenize_sentences
 
 logger = logging.getLogger(__name__)
 
 _NEXT_LABEL = r"Submitted\s+To|Submitted\s+By|Subject|Semester|Table of Contents"
-_MAX_ANSWER_WORDS = 32
+_FIELD_SENTENCE = {
+    "Subject": "The subject of this document is {value}.",
+    "Semester": "The semester given in the document is {value}.",
+    "Submitted To": "This document was submitted to {value}.",
+    "Submitted By": "This document was submitted by {value}.",
+}
+_QUESTION_STOP = frozenset({
+    "what", "which", "who", "whom", "whose", "when", "where", "why", "how",
+    "is", "are", "was", "were", "do", "does", "did", "can", "could", "would",
+    "should", "a", "an", "the", "of", "to", "in", "on", "for", "and", "or",
+    "with", "about", "from", "this", "that", "these", "those", "it", "its",
+    "be", "been", "being", "please", "tell", "me", "explain", "describe",
+    "give", "into", "over", "than", "then", "there", "their", "they", "them",
+    "your", "you", "our", "any", "some", "such", "not", "no", "yes", "does",
+})
+_WEAK_TERMS = frozenset({
+    "main", "used", "using", "use", "study", "research", "system", "document",
+    "paper", "based", "also", "major", "work", "project", "proposed",
+})
+_NO_ANSWER = "The document does not answer that question."
 
 _embedder = None
 _qa_model = None
@@ -94,38 +113,10 @@ def _read_answer_span(question: str, context: str) -> tuple[str, float] | None:
     return answer, start_prob * end_prob
 
 
-def _tfidf_rank_sentences(question: str, sentences: list[str], top_k: int = 3) -> list[tuple[str, float]]:
-    from sklearn.feature_extraction.text import TfidfVectorizer
-
-    docs = [question] + sentences
-    try:
-        vectorizer = TfidfVectorizer(stop_words="english")
-        matrix = vectorizer.fit_transform(docs)
-        sims = cosine_similarity(matrix[0:1], matrix[1:]).flatten()
-    except ValueError:
-        return [(s, 0.0) for s in sentences[:top_k]]
-
-    ranked_idx = np.argsort(sims)[::-1][:top_k]
-    return [(sentences[i], float(sims[i])) for i in ranked_idx]
-
-
 def _repair_layout_text(text: str) -> str:
     text = re.sub(r"[.\u2024…]{3,}", " ", text or "")
     text = re.sub(r"\bAnalys is\b", "Analysis", text, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", text).strip()
-
-
-def _split_passages(text: str) -> list[str]:
-    text = _repair_layout_text(text)
-    pieces = re.split(rf"(?=(?:{_NEXT_LABEL})\s*:)", text)
-    passages: list[str] = []
-    for piece in pieces:
-        parts = tokenize_sentences(piece) or [piece]
-        for sentence in parts:
-            sentence = sentence.strip(" -")
-            if len(sentence.split()) >= 3:
-                passages.append(sentence)
-    return passages
 
 
 def _field_answer(question: str, document: str) -> str | None:
@@ -151,122 +142,189 @@ def _field_answer(question: str, document: str) -> str | None:
             continue
         value = re.sub(r"\s+", " ", match.group(1)).strip(" .,-")
         if value:
-            return value
+            return _FIELD_SENTENCE[label].format(value=value)
     return None
+
+
+def _content_terms(question: str) -> list[str]:
+    terms: list[str] = []
+    for word in re.findall(r"[a-z0-9]+", question.lower()):
+        if word in _QUESTION_STOP or len(word) < 3 or word in terms:
+            continue
+        terms.append(word)
+    return terms
+
+
+def _covers(term: str, word: str) -> bool:
+    if term == word:
+        return True
+    if len(term) >= 4 and word.startswith(term) and 0 < len(word) - len(term) <= 6:
+        return True
+    if len(word) >= 4 and term.startswith(word) and 0 < len(term) - len(word) <= 6:
+        return True
+
+    def stem(token: str) -> str:
+        base = token
+        if len(base) > 5 and base.endswith("ing"):
+            base = base[:-3]
+        elif len(base) > 4 and base.endswith("ed"):
+            base = base[:-2]
+        elif len(base) > 4 and base.endswith("es"):
+            base = base[:-2]
+        elif len(base) > 4 and base.endswith("s") and not base.endswith("ss"):
+            base = base[:-1]
+        if len(base) > 4 and base.endswith("e"):
+            base = base[:-1]
+        return base
+
+    left, right = stem(term), stem(word)
+    return len(left) >= 4 and left == right
+
+
+def _usable_sentence(sentence: str) -> bool:
+    sentence = sentence.strip()
+    words = re.findall(r"[A-Za-z]+", sentence)
+    if len(words) < 6 or len(words) > 70:
+        return False
+    if not sentence[0].isupper() or sentence[-1] not in ".!?":
+        return False
+    first = re.sub(r"[^a-z]", "", words[0].lower())
+    if first in {"and", "but", "or", "so", "because", "which", "that"}:
+        return False
+    letters = sum(ch.isalpha() for ch in sentence)
+    if letters < int(len(sentence) * 0.55):
+        return False
+    try:
+        from sentence_quality import _tagger_ready
+
+        if _tagger_ready():
+            import nltk
+
+            tags = nltk.pos_tag(nltk.word_tokenize(sentence))
+            finite = {"VB", "VBD", "VBN", "VBP", "VBZ", "MD"}
+            return any(tag in finite for _, tag in tags)
+    except Exception:  # noqa: BLE001
+        pass
+    return _has_verb(sentence)
+
+
+def _candidate_sentences(document: str) -> list[str]:
+    repaired = repair_document_text(document)
+    raw: list[str] = []
+    for para in re.split(r"\n{2,}", repaired):
+        para = para.strip()
+        if not para:
+            continue
+        raw.extend(tokenize_sentences(para) or [para])
+
+    sentences: list[str] = []
+    seen: set[str] = set()
+    for sentence in raw:
+        polished = polish_sentence(sentence)
+        key = polished.lower()
+        if key in seen or not _usable_sentence(polished):
+            continue
+        seen.add(key)
+        sentences.append(polished)
+    return sentences[:900]
+
+
+def _intent_hit(question: str, words: list[str]) -> bool:
+    q = f" {question.lower()} "
+    groups: list[tuple[str, ...]] = []
+    if any(word in q for word in (" objective ", " aim ", " purpose ", " goal ")):
+        groups.append(("objective", "aim", "purpose", "goal"))
+    if any(word in q for word in (" method ", " methodology ", " approach ", " algorithm ", " how ", " technique ", " model ")):
+        groups.append(("method", "methodology", "approach", "algorithm", "classifier", "training", "trained", "model", "network"))
+    if any(word in q for word in (" accuracy ", " result ", " finding ", " performance ", " score ", " percent ")):
+        groups.append(("accuracy", "precision", "recall", "achieved", "finding", "findings", "percent", "result"))
+    if any(word in q for word in (" conclude ", " conclusion ", " summarize ", " summary ")):
+        groups.append(("conclude", "concludes", "conclusion", "therefore"))
+    if q.strip().startswith("who ") or " who " in q:
+        groups.append(("collected", "author", "submitted", "partner", "student", "professor"))
+    return any(
+        any(_covers(cue, word) for word in words)
+        for group in groups
+        for cue in group
+    )
+
+
+def _coverage(terms: list[str], words: list[str]) -> float:
+    if not terms:
+        return 0.0
+    total = 0.0
+    hit = 0.0
+    for term in terms:
+        weight = 0.35 if term in _WEAK_TERMS else 1.0
+        total += weight
+        if any(_covers(term, word) for word in words):
+            hit += weight
+    return hit / total if total else 0.0
+
+
+def _rank_sentences(question: str, sentences: list[str]) -> list[tuple[float, str]]:
+    terms = _content_terms(question)
+    strong = [term for term in terms if term not in _WEAK_TERMS]
+    ranked: list[tuple[float, str]] = []
+
+    if not strong:
+        if sentences:
+            return [(0.72, sentences[0])]
+        return []
+
+    tfidf_scores = {sentence: 0.0 for sentence in sentences}
+    try:
+        from sklearn.feature_extraction.text import TfidfVectorizer
+
+        matrix = TfidfVectorizer(stop_words="english").fit_transform([question, *sentences])
+        sims = cosine_similarity(matrix[0:1], matrix[1:]).flatten()
+        tfidf_scores = {sentence: float(sims[i]) for i, sentence in enumerate(sentences)}
+    except ValueError:
+        pass
+
+    for sentence in sentences:
+        words = re.findall(r"[a-z0-9]+", sentence.lower())
+        covered = _coverage(terms, words)
+        if covered <= 0:
+            continue
+        score = covered
+        if _intent_hit(question, words):
+            score += 0.28
+        score += 0.12 * tfidf_scores.get(sentence, 0.0)
+        ranked.append((score, sentence))
+
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return ranked
 
 
 def find_relevant_context(
     question: str, document: str, top_k: int = 3, neighbor_span: int = 1
 ) -> dict[str, Any]:
-    sentences = _split_passages(document)
-    if not sentences:
-        return {"context": document[:2000], "scores": [], "sentences": []}
-    if len(sentences) > 900:
-        sentences = sentences[:900]
-
-    embedder = _get_embedder()
-    if embedder is not None:
-        try:
-            q_emb = embedder.encode([question])
-            s_emb = embedder.encode(sentences)
-            sims = cosine_similarity(q_emb, s_emb).flatten()
-            ranked_idx = np.argsort(sims)[::-1][:top_k]
-            scored = [(sentences[i], float(sims[i])) for i in ranked_idx]
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Embedding similarity failed: %s", exc)
-            scored = _tfidf_rank_sentences(question, sentences, top_k=top_k)
-            ranked_idx = [sentences.index(s) for s, _ in scored if s in sentences]
-    else:
-        scored = _tfidf_rank_sentences(question, sentences, top_k=top_k)
-        ranked_idx = []
-        for s, _ in scored:
-            try:
-                ranked_idx.append(sentences.index(s))
-            except ValueError:
-                continue
-
-    # Expand with neighboring sentences for richer context
-    context_indices: set[int] = set()
-    for i in ranked_idx:
-        start = max(0, int(i) - neighbor_span)
-        end = min(len(sentences), int(i) + neighbor_span + 1)
-        for j in range(start, end):
-            context_indices.add(j)
-
-    ordered = sorted(context_indices) if context_indices else list(range(min(top_k, len(sentences))))
-    context = " ".join(sentences[i] for i in ordered)
-
+    del neighbor_span  # Answers stay on the matching sentence instead of nearby text.
+    sentences = _candidate_sentences(document)
+    ranked = _rank_sentences(question, sentences)
+    kept = [(score, sentence) for score, sentence in ranked if score >= 0.45][:top_k]
+    if not kept and ranked and _content_terms(question) == [t for t in _content_terms(question) if t in _WEAK_TERMS]:
+        kept = ranked[:1]
+    context = " ".join(sentence for _, sentence in kept)
     return {
         "context": context,
-        "scores": [{"sentence": s, "similarity": round(score, 4)} for s, score in scored],
-        "sentences": [s for s, _ in scored],
+        "scores": [
+            {"sentence": sentence, "similarity": round(min(score, 0.99), 4)}
+            for score, sentence in kept
+        ],
+        "sentences": [sentence for _, sentence in kept],
     }
 
 
-def _complete_answer_sentence(answer: str, scored_sentences: list[dict], context: str) -> str:
-    answer = re.sub(r"\s+", " ", (answer or "")).strip(" .")
-    if not answer:
-        return ""
-    lowered = answer.lower()
-    for item in scored_sentences or []:
-        sentence = re.sub(r"\s+", " ", item.get("sentence") or "").strip()
-        if (
-            lowered in sentence.lower()
-            and 4 <= len(sentence.split()) <= _MAX_ANSWER_WORDS
-        ):
-            if sentence[-1] not in ".!?":
-                sentence += "."
-            if sentence[0].islower():
-                sentence = sentence[0].upper() + sentence[1:]
-            return sentence
-    for sentence in tokenize_sentences(context or ""):
-        sentence = re.sub(r"\s+", " ", sentence).strip()
-        if (
-            lowered in sentence.lower()
-            and 4 <= len(sentence.split()) <= _MAX_ANSWER_WORDS
-        ):
-            if sentence[-1] not in ".!?":
-                sentence += "."
-            if sentence and sentence[0].islower():
-                sentence = sentence[0].upper() + sentence[1:]
-            return sentence
-    if answer[0].islower():
-        return f"According to the document, {answer}."
-    if answer[-1] not in ".!?":
-        return f"{answer}."
-    return answer
-
-
-def _clip_answer(text: str) -> str:
-    words = re.sub(r"\s+", " ", text or "").strip().split()
-    if len(words) <= _MAX_ANSWER_WORDS:
-        return " ".join(words)
-    return " ".join(words[:_MAX_ANSWER_WORDS]).rstrip(".,;:") + "."
-
-
-def _fallback_answer(question: str, context: str, scored_sentences: list[dict]) -> dict:
-    field = _field_answer(question, context)
-    if field:
-        return {
-            "answer": field,
-            "confidence": 0.9,
-            "method": "document_field",
-        }
-    if scored_sentences:
-        best = _clip_answer(
-            _complete_answer_sentence(
-                scored_sentences[0]["sentence"], scored_sentences, context
-            )
-        )
-        confidence = scored_sentences[0]["similarity"]
-    else:
-        best = _clip_answer(context[:300])
-        confidence = 0.0
-    return {
-        "answer": best,
-        "confidence": round(float(confidence), 4),
-        "method": "semantic_extractive",
-    }
+def _sentence_for_span(span: str, sentences: list[str]) -> str:
+    needle = re.sub(r"\s+", " ", span or "").strip(" .").lower()
+    if needle:
+        for sentence in sentences:
+            if needle in sentence.lower() and _usable_sentence(sentence):
+                return sentence
+    polished = polish_sentence(span)
+    return polished if _usable_sentence(polished) else ""
 
 
 def answer_question(question: str, document: str) -> dict:
@@ -278,6 +336,7 @@ def answer_question(question: str, document: str) -> dict:
             "context": "",
             "relevant_sentences": [],
             "method": "none",
+            "found": False,
             "error": "Question cannot be empty.",
         }
 
@@ -289,36 +348,47 @@ def answer_question(question: str, document: str) -> dict:
             "context": field,
             "relevant_sentences": [{"sentence": field, "similarity": 0.92}],
             "method": "document_field",
+            "found": True,
         }
 
-    relevant = find_relevant_context(question, document, top_k=4, neighbor_span=1)
-    context = relevant["context"] or document[:2000]
+    relevant = find_relevant_context(question, document, top_k=3)
+    support = relevant["scores"]
+    if support:
+        try:
+            span = _read_answer_span(question, relevant["context"])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("QA model failed: %s", exc)
+            span = None
+        if span is not None:
+            raw_answer, model_score = span
+            sentence = _sentence_for_span(
+                raw_answer, [item["sentence"] for item in support]
+            )
+            if sentence and model_score >= 0.2:
+                return {
+                    "answer": sentence,
+                    "confidence": round(min(0.99, max(model_score, support[0]["similarity"])), 4),
+                    "context": sentence,
+                    "relevant_sentences": support,
+                    "method": "distilbert",
+                    "found": True,
+                }
 
-    try:
-        span = _read_answer_span(question, context)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("QA model failed: %s", exc)
-        span = None
+        best = support[0]
+        return {
+            "answer": best["sentence"],
+            "confidence": best["similarity"],
+            "context": best["sentence"],
+            "relevant_sentences": support,
+            "method": "document_sentence",
+            "found": True,
+        }
 
-    if span is not None:
-        raw_answer, score = span
-        answer_text = _clip_answer(
-            _complete_answer_sentence(raw_answer, relevant["scores"], context)
-        )
-        if answer_text and score >= 0.08:
-            return {
-                "answer": answer_text,
-                "confidence": round(score, 4),
-                "context": context,
-                "relevant_sentences": relevant["scores"],
-                "method": "distilbert",
-            }
-
-    fallback = _fallback_answer(question, context, relevant["scores"])
     return {
-        "answer": fallback["answer"],
-        "confidence": fallback["confidence"],
-        "context": context,
-        "relevant_sentences": relevant["scores"],
-        "method": fallback["method"],
+        "answer": _NO_ANSWER,
+        "confidence": 0.0,
+        "context": "",
+        "relevant_sentences": [],
+        "method": "none",
+        "found": False,
     }

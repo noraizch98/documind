@@ -203,13 +203,20 @@ qa = st.session_state.get("qa")
 if qa:
     if qa.get("error"):
         st.error(qa["error"])
+    elif qa.get("found") is False:
+        st.info(qa.get("answer") or "The document does not answer that question.")
     else:
         st.markdown(f"**{st.session_state.get('qa_question', 'Answer')}**")
-        st.write(qa.get("answer") or "No answer found in this document.")
-        st.caption(f"{qa.get('method', 'extractive')} · confidence {qa.get('confidence', 0):.0%}")
-        sentences = qa.get("relevant_sentences") or []
-        if sentences:
-            with st.expander("Sentences used"):
-                for item in sentences[:4]:
-                    sentence = item["sentence"] if isinstance(item, dict) else str(item)
+        st.write(qa.get("answer") or "The document does not answer that question.")
+        if qa.get("confidence"):
+            st.caption(f"From the document · {qa['confidence']:.0%} match")
+        shown = (qa.get("answer") or "").strip()
+        extra = []
+        for item in qa.get("relevant_sentences") or []:
+            sentence = item["sentence"] if isinstance(item, dict) else str(item)
+            if sentence.strip() and sentence.strip() != shown:
+                extra.append(sentence)
+        if extra:
+            with st.expander("Other matching sentences"):
+                for sentence in extra[:3]:
                     st.write(sentence)
